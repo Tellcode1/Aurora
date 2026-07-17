@@ -357,7 +357,7 @@ push_unique(u32* arr, u32 count, u32 value)
 static bool
 create_logical_device(aurora_device* dev, const aurora_device_create_info* info, queue_families qf)
 {
-  u32 unique[5];
+  u32 unique[5]    = { 0 };
   u32 unique_count = 0;
   unique_count     = push_unique(unique, unique_count, qf.graphics);
   unique_count     = push_unique(unique, unique_count, qf.present);

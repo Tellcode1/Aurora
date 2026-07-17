@@ -1,5 +1,7 @@
+#include "inc/buffer.h"
 #include "inc/device.h"
 #include "inc/frame.h"
+#include "inc/memory.h"
 #include "inc/pipeline.h"
 #include "inc/shader.h"
 #include "inc/swapchain.h"
@@ -15,7 +17,12 @@
 
 #define CLAMP(x, min, max) ((x) < (min) ? (min) : ((x) > (max) ? (max) : (x)))
 
-static const u32 g_frames_in_flight = 2;
+static const u32 g_frames_in_flight = 3;
+
+struct vec2 {
+  float x;
+  float y;
+};
 
 static VkExtent2D
 query_win_size(aurora_device* dev)
@@ -68,7 +75,7 @@ read_file(const char* path, u32** out_data, usize* out_size)
 }
 
 static void
-record_frame(aurora_frame* frame, aurora_swapchain* swapchain, aurora_pipeline* pipeline, u32 image_index)
+record_frame(aurora_frame* frame, aurora_swapchain* swapchain, aurora_pipeline* pipeline, const aurora_buffer* buf, u32 image_index)
 {
   if (swapchain->image_in_flight[image_index] != VK_NULL_HANDLE) {
     vkWaitForFences(swapchain->dev->device, 1, &swapchain->image_in_flight[image_index], VK_TRUE, UINT64_MAX);
@@ -122,7 +129,9 @@ record_frame(aurora_frame* frame, aurora_swapchain* swapchain, aurora_pipeline* 
   vkCmdSetScissor(frame->cmd, 0, 1, &scissor);
 
   /* TEST */
+  VkDeviceSize offsets = 0;
   vkCmdBindPipeline(frame->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
+  vkCmdBindVertexBuffers(frame->cmd, 0, 1, &buf->handle, &offsets);
   vkCmdDraw(frame->cmd, 3, 1, 0, 0);
 
   vkCmdEndRendering(frame->cmd);
@@ -188,13 +197,16 @@ submit_and_present(aurora_device* dev, aurora_swapchain* swapchain, aurora_frame
 int
 main(void)
 {
-  SDL_Window*       win       = NULL;
-  aurora_device     dev       = { 0 };
-  aurora_swapchain  swapchain = { 0 };
-  aurora_shader     vert      = { 0 };
-  aurora_shader     frag      = { 0 };
-  aurora_pipeline   pipeline  = { 0 };
-  aurora_frame_ring frames    = { 0 };
+  SDL_Window*       win            = NULL;
+  aurora_allocator* allocator      = NULL;
+  aurora_device     dev            = { 0 };
+  aurora_swapchain  swapchain      = { 0 };
+  aurora_shader     vert           = { 0 };
+  aurora_shader     frag           = { 0 };
+  aurora_pipeline   pipeline       = { 0 };
+  aurora_frame_ring frames         = { 0 };
+  aurora_buffer     vbuffer        = { 0 };
+  aurora_memory     vbuffer_memory = { 0 };
 
   u32*  vert_data = NULL;
   u32*  frag_data = NULL;
@@ -255,11 +267,26 @@ main(void)
     goto RET;
   }
 
-  aurora_pipeline_desc pipeline_desc = aurora_pipeline_desc_defaults();
-  pipeline_desc.vertex_shader        = &vert;
-  pipeline_desc.fragment_shader      = &frag;
-  pipeline_desc.color_formats        = &swapchain.image_format;
-  pipeline_desc.color_format_count   = 1;
+  aurora_pipeline_desc pipeline_desc   = aurora_pipeline_desc_defaults();
+  pipeline_desc.vertex_shader          = &vert;
+  pipeline_desc.fragment_shader        = &frag;
+  pipeline_desc.color_formats          = &swapchain.image_format;
+  pipeline_desc.color_format_count     = 1;
+  pipeline_desc.vertex_attribute_count = 1;
+  pipeline_desc.vertex_attributes      = (VkVertexInputAttributeDescription[]){
+    (VkVertexInputAttributeDescription){
+        .location = 0,
+        .binding  = 0,
+        .format   = VK_FORMAT_R32G32_SFLOAT,
+        .offset   = 0,
+    },
+  };
+  pipeline_desc.vertex_binding_count = 1;
+  pipeline_desc.vertex_bindings      = (VkVertexInputBindingDescription[]){ {
+      .binding   = 0,
+      .stride    = sizeof(struct vec2),
+      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+  } };
 
   if (aurora_pipeline_create(&dev, NULL, &pipeline_desc, &pipeline)) {
     fprintf(stderr, "Pipeline creation failed\n");
@@ -270,6 +297,29 @@ main(void)
     fprintf(stderr, "Frame ring creation failed\n");
     goto RET;
   }
+
+  struct vec2 verts[] = {
+    (struct vec2){ -0.5F, 0.5F },
+    (struct vec2){ 0.5F, 0.5F },
+    (struct vec2){ 0.0F, -0.5F },
+  };
+  if (aurora_buffer_init(&dev, sizeof(verts), sizeof(struct vec2), AURORA_BUFFER_TYPE_VERTEX, &vbuffer)) {}
+
+  aurora_allocator_init(&dev, &allocator);
+
+  VkMemoryRequirements memory_requirements;
+  vkGetBufferMemoryRequirements(dev.device, aurora_buffer_get_handle(&vbuffer), &memory_requirements);
+
+  aurora_memory_alloc(
+      allocator,
+      memory_requirements.size,
+      memory_requirements.alignment,
+      memory_requirements.memoryTypeBits,
+      AURORA_MEMORY_USAGE_GPU_ONLY,
+      &vbuffer_memory);
+
+  aurora_buffer_bind_to_memory(&vbuffer_memory, 0, &vbuffer);
+  aurora_buffer_write(&vbuffer, sizeof(verts), verts, 0);
 
   bool running = true;
   while (running) {
@@ -288,7 +338,7 @@ main(void)
       continue;
     }
 
-    record_frame(frame, &swapchain, &pipeline, image_index);
+    record_frame(frame, &swapchain, &pipeline, &vbuffer, image_index);
     submit_and_present(&dev, &swapchain, frame, image_index);
 
     aurora_frame_ring_advance(&frames);
@@ -301,6 +351,9 @@ RET:
   aurora_shader_free(&frag);
   free(vert_data);
   free(frag_data);
+  aurora_buffer_free(&vbuffer);
+  aurora_memory_free(&vbuffer_memory);
+  aurora_allocator_free(allocator);
   aurora_swapchain_free(&swapchain);
   aurora_device_free(&dev);
   if (win) SDL_DestroyWindow(win);
